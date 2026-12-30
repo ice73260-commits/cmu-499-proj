@@ -1,4 +1,5 @@
 import datetime
+import urllib.parse
 import numpy as np
 import pandas as pd
 import plotly.express as px
@@ -8,32 +9,58 @@ import streamlit as st
 st.set_page_config(page_title="CMU PVD Plan 12 Optimizer", layout="wide")
 st.title("ระบบจัดพอร์ตกองทุนสำรองเลี้ยงชีพ (แผน 12 DIY)")
 
-# --- 1. ดึงข้อมูลจาก Google Sheets หลังบ้าน ---
+# --- 1. ดึงข้อมูลจาก Google Sheets หลังบ้าน (อ่านจากแท็บ 'ชีต1' โดยตรง) ---
 SHEET_ID = "1qXgzMrWIuRxqF9PUmUvKfs3nwjv4dNWdp_KeyIcEh9U"
-SHEET_NAME = "Returns"
-CSV_URL = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/gviz/tq?tqx=out:csv&sheet={SHEET_NAME}"
+SHEET_NAME = "ชีต1"
+ENCODED_SHEET = urllib.parse.quote(SHEET_NAME)
+CSV_URL = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/gviz/tq?tqx=out:csv&sheet={ENCODED_SHEET}"
+
+fund_cols = [
+    "R_PVDKTSS",
+    "R_PVDKTFIX-1Y3Y",
+    "R_KT-BOND",
+    "R_KT-GEQ-A",
+    "R_KT-GOLD",
+    "R_KT-PIF-A",
+    "R_FOF",
+]
+
+def parse_thai_date(val):
+    s = str(val).strip()
+    parts = s.split("/")
+    if len(parts) == 3:
+        d, m, y = int(parts[0]), int(parts[1]), int(parts[2])
+        if y > 2400:  # แปลง พ.ศ. เป็น ค.ศ.
+            y -= 543
+        return pd.Timestamp(year=y, month=m, day=d)
+    return pd.to_datetime(s, errors="coerce")
 
 @st.cache_data(ttl=60)
 def load_data():
     df = pd.read_csv(CSV_URL)
-    df["Date"] = pd.to_datetime(df["Date"])
+    # ตั้งชื่อคอลัมน์แรกเป็น Date (กรณี A1 ว่าง)
+    df = df.rename(columns={df.columns[0]: "Date"})
+    df["Date"] = df["Date"].apply(parse_thai_date)
+    df = df.dropna(subset=["Date"])
+
+    # แปลงคอลัมน์ผลตอบแทนจากข้อความ % เป็นทศนิยม
+    for col in fund_cols:
+        df[col] = (
+            df[col]
+            .astype(str)
+            .str.replace("%", "", regex=False)
+            .str.replace(",", "", regex=False)
+            .str.strip()
+        )
+        df[col] = pd.to_numeric(df[col], errors="coerce") / 100.0
+
     return df.sort_values("Date")
 
 try:
     df = load_data()
-except Exception:
-    st.error("ไม่สามารถดึงข้อมูลจาก Google Sheets ได้ กรุณาตรวจสอบ SHEET_ID และสิทธิ์การแชร์")
+except Exception as e:
+    st.error(f"ไม่สามารถดึงข้อมูลจาก Google Sheets ได้: {e}")
     st.stop()
-
-fund_cols = [
-    "PVDKTSS",
-    "PVDKTFIX_1Y3Y",
-    "KT_BOND",
-    "KT_GEQ_A",
-    "KT_GOLD",
-    "KT_PIF_A",
-    "R_FOF",
-]
 
 # --- 2. รับข้อมูลจากผู้ใช้ (หน้าบ้าน) ---
 st.sidebar.header("กรอกข้อมูลเพื่อคำนวณพอร์ต")
@@ -79,9 +106,9 @@ res = minimize(
 )
 
 # --- 4. แสดงผลลัพธ์ ---
-st.subheader(
-    f"ผลลัพธ์พอร์ตการลงทุน (ข้อมูลอัปเดตถึง: {df_filtered['Date'].max().strftime('%d/%m/%Y')})"
-)
+latest_dt = df_filtered["Date"].max()
+latest_th = f"{latest_dt.day:02d}/{latest_dt.month:02d}/{latest_dt.year + 543}"
+st.subheader(f"ผลลัพธ์พอร์ตการลงทุน (ข้อมูลอัปเดตถึง: {latest_th})")
 
 if res.success:
     w_opt = res.x
@@ -93,7 +120,8 @@ if res.success:
     col2.metric("ความเสี่ยงพอร์ต (% SD ต่อไตรมาส)", f"{port_sd:.4f}%")
     col3.metric("จำนวนไตรมาสที่ใช้คำนวณ", f"{len(df_filtered)} ไตรมาส")
 
-    res_df = pd.DataFrame({"กองทุน": fund_cols, "สัดส่วน (%)": w_opt * 100})
+    clean_names = [c.replace("R_", "") for c in fund_cols]
+    res_df = pd.DataFrame({"กองทุน": clean_names, "สัดส่วน (%)": w_opt * 100})
     res_df = res_df[res_df["สัดส่วน (%)"] > 0.01].sort_values("สัดส่วน (%)", ascending=False)
 
     c1, c2 = st.columns([1, 1])
